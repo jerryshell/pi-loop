@@ -1,0 +1,8 @@
+{
+  // 测试按用例组织，不以复杂度阈值约束
+  "health": {
+    "ignore": ["tests/**"],
+    // Bun 只输出 text/lcov 覆盖率，fallow 读 Istanbul JSON；这里用静态 CRAP，阈值留出余量
+    "maxCrap": 40,
+  },
+}

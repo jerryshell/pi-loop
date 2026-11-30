@@ -1,7 +1,7 @@
 {
   "name": "pi-loop",
-  "version": "0.2.1",
-  "description": "Pi 扩展：激活后无限自我迭代",
+  "version": "0.3.2",
+  "description": "Pi 扩展：持续自我迭代，可设时间预算",
   "keywords": [
     "pi-package"
   ],
@@ -17,18 +17,26 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint",
+    "lint": "oxlint --deny-warnings",
+    "lint:types": "oxlint --type-aware --deny-warnings",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
-    "check": "npm run typecheck && npm run lint && npm run format:check"
+    "test": "bun test --check",
+    "test:coverage": "bun test --coverage",
+    "quality": "fallow",
+    "quality:dead": "fallow dead-code",
+    "quality:health": "fallow health --hotspots",
+    "check": "bun run typecheck && bun run lint && bun run lint:types && bun run format:check && bun run test:coverage && bun run quality"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "^1.7.0",
     "@earendil-works/pi-coding-agent": "^1.7.0",
     "@earendil-works/pi-tui": "^1.7.0",
-    "@types/node": "^26.6.11",
+    "@types/bun": "^1.4.5",
+    "fallow": "^3.51.0",
     "oxfmt": "^0.80.0",
     "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "typescript": "^7.0.2"
   },
   "peerDependencies": {
