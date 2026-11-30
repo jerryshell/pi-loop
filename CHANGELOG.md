@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.2.1 - 2026-11-30
+
+### 依赖
+
+- 宿主包下限提升至 `^1.7.0`：`@earendil-works/pi-ai`、`@earendil-works/pi-coding-agent`、`@earendil-works/pi-tui`。
+- 开发依赖下限提升：`@types/node` `^26.6.11`、`oxfmt` `^0.80.0`、`oxlint` `^1.95.0`；`packageManager` 固定为 `bun@1.4.5`。
+- 传递依赖 `lru-cache` 由 11.5.3 升至 11.5.4，`bun.lock` 同步刷新。
+- 直接依赖的数量与分类不变；`bun prune --check` 无多余包。
+
 ## 0.2.0 - 2026-11-05
 
 ### 变更

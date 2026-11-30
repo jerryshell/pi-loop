@@ -1,6 +1,6 @@
 {
   "name": "pi-loop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Pi 扩展：激活后无限自我迭代",
   "keywords": [
     "pi-package"
