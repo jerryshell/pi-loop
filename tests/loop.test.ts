@@ -24,6 +24,8 @@ interface Harness {
   getStatus(): string | undefined;
   setIdle(value: boolean): void;
   setSessionEntries(value: any[]): void;
+  setContextEntries(value: any[]): void;
+  setModelRegistry(value: any): void;
   shutdown(): Promise<void>;
 }
 
@@ -31,6 +33,7 @@ function createHarness(): Harness {
   let idle = true;
   let status: string | undefined;
   let sessionEntries: any[] = [];
+  let contextEntries: any[] = [];
   let renderer: any;
   const handlers = new Map<string, Handler>();
   const commands = new Map<string, CommandDef>();
@@ -55,12 +58,25 @@ function createHarness(): Harness {
     isIdle: () => idle,
     hasPendingMessages: () => false,
     getContextUsage: () => ({ percent: 12 }),
-    model: { contextWindow: 200_000 },
+    model: { provider: "faux", id: "faux-1", contextWindow: 200_000 },
     compact() {},
     abort() {
       idle = true;
     },
-    sessionManager: { getEntries: () => sessionEntries },
+    sessionManager: {
+      getEntries: () => sessionEntries,
+      buildContextEntries: () => contextEntries,
+    },
+    modelRegistry: {
+      getAvailable: () => [],
+      getModelsOfType: () => [],
+      complete: async () => {
+        throw new Error("测试未定义 complete");
+      },
+      classify: async () => {
+        throw new Error("测试未定义 classify");
+      },
+    },
   };
   const pi: any = {
     registerMessageRenderer(_type: string, fn: any) {
@@ -98,6 +114,12 @@ function createHarness(): Harness {
     setSessionEntries(value: any[]) {
       sessionEntries = value;
     },
+    setContextEntries(value: any[]) {
+      contextEntries = value;
+    },
+    setModelRegistry(value: any) {
+      ctx.modelRegistry = value;
+    },
     async shutdown() {
       await handlers.get("session_shutdown")?.({}, ctx);
     },
@@ -121,8 +143,9 @@ const loop = (args: string) => harness!.commands.get("loop")!.handler(args, harn
 const offNow = () => harness!.commands.get("loop-off-now")!.handler("", harness!.ctx);
 const off = () => harness!.commands.get("loop-off")!.handler("", harness!.ctx);
 const handler = (name: string) => harness!.handlers.get(name)!;
-const beforeSettle = (outcome: string) =>
-  handler("agent_before_settle")({ outcome, entries: [] }, harness!.ctx);
+async function beforeSettle(outcome: string): Promise<any> {
+  return handler("agent_before_settle")({ outcome, entries: [] }, harness!.ctx);
+}
 
 describe("时间预算", () => {
   test("激活时解析目标与时长", async () => {
@@ -300,5 +323,215 @@ describe("终端显示", () => {
       "收尾指令",
     );
     expect(render({ iteration: 2, goal: "x", stallStreak: 0 }, true)).toContain("完整指令");
+  });
+});
+
+describe("裁判判定", () => {
+  const loopLlm = (args: string) => harness!.commands.get("loop-llm")!.handler(args, harness!.ctx);
+
+  const chatRegistry = (text: () => string, calls?: { count: number }) => ({
+    getAvailable: () => [{ provider: "faux", id: "faux-1" }],
+    getModelsOfType: () => [],
+    complete: async (_model: any, _context: any, _options: any) => {
+      if (calls) calls.count += 1;
+      return {
+        role: "assistant",
+        content: [{ type: "text", text: text() }],
+        stopReason: "stop",
+        usage: { cost: { total: 0.01, totalFromProvider: true } },
+      };
+    },
+  });
+
+  test("裁判说 YES 时继续下一轮，并读取目标与会话", async () => {
+    harness = createHarness();
+    const prompts: string[] = [];
+    harness.setModelRegistry({
+      ...chatRegistry(() => "YES\n政策页还有工作"),
+      complete: async (_model: any, context: any) => {
+        prompts.push(context.messages[0].content);
+        return {
+          role: "assistant",
+          content: [{ type: "text", text: "YES\n政策页还有工作" }],
+          stopReason: "stop",
+          usage: { cost: { total: 0.01, totalFromProvider: true } },
+        };
+      },
+    });
+    harness.setContextEntries([
+      { type: "message", message: { role: "user", content: "修政策页" } },
+      {
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "继续修" }] },
+      },
+    ]);
+
+    await loopLlm("chat faux/faux-1 1h 修政策页");
+    expect(harness.getStatus()).toContain("裁判chat");
+
+    const next = await beforeSettle("completed");
+    expect(next?.continue).toBe(true);
+    expect(next?.entries[0].details.kind).toBe("iteration");
+    expect(prompts[0]).toContain("目标：修政策页");
+    expect(prompts[0]).toContain("[你] 修政策页");
+    expect(prompts[0]).toContain("[Pi] 继续修");
+  });
+
+  test("裁判说 NO 时停止，理由进通知", async () => {
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "NO\n目标已完成"));
+    await loopLlm("chat 修政策页");
+    harness.setIdle(true);
+
+    const result = await beforeSettle("completed");
+    expect(result).toBeUndefined();
+    expect(harness.notices.at(-1)?.message).toContain("裁判判定停止");
+    expect(harness.notices.at(-1)?.message).toContain("目标已完成");
+  });
+
+  test("裁判连续失败三轮后停止，失败期间继续", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      ...chatRegistry(() => {
+        throw new Error("裁判模型不可用");
+      }),
+      complete: async () => {
+        throw new Error("裁判模型不可用");
+      },
+    });
+    await loopLlm("chat 修政策页");
+
+    const first = await beforeSettle("completed");
+    expect(first?.continue).toBe(true);
+    const second = await beforeSettle("completed");
+    expect(second?.continue).toBe(true);
+
+    const third = await beforeSettle("completed");
+    expect(third).toBeUndefined();
+    expect(harness.notices.at(-1)?.message).toContain("连续 3 轮没有可用判定");
+  });
+
+  test("答非所问也计入失败轮数", async () => {
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "我觉得差不多可以了"));
+    await loopLlm("chat 修政策页");
+
+    await beforeSettle("completed");
+    await beforeSettle("completed");
+    const third = await beforeSettle("completed");
+    expect(third).toBeUndefined();
+    expect(harness.notices.at(-1)?.message).toContain("连续 3 轮");
+  });
+
+  test("分类器裁判读判定与置信度；无分类器时拒绝", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      getAvailable: () => [],
+      getModelsOfType: (type: string) =>
+        type === "classifier" ? [{ provider: "faux-jev", id: "jev-1" }] : [],
+      classify: async () => ({
+        answers: { verdict: { type: "choice", choice: "stop", confidence: 0.9 } },
+        stopReason: "stop",
+        usage: { cost: { total: 0.005, totalFromProvider: true } },
+      }),
+    });
+
+    await loopLlm("ask 修政策页");
+    expect(harness.getStatus()).toContain("裁判ask");
+    const result = await beforeSettle("completed");
+    expect(result).toBeUndefined();
+    expect(harness.notices.at(-1)?.message).toContain("裁判判定停止");
+    expect(harness.notices.at(-1)?.message).toContain("置信度 0.90");
+  });
+
+  test("无分类器时 ask 被拒绝，循环状态不变", async () => {
+    harness = createHarness();
+    await loopLlm("ask 修政策页");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+    expect(harness.notices.at(-1)?.message).toContain("没有可用的分类器模型");
+    expect(harness.commands.get("loop")).toBeDefined();
+    expect(harness.getStatus()).toBeUndefined();
+  });
+
+  test("多个分类器时要求指定", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      getAvailable: () => [],
+      getModelsOfType: (type: string) =>
+        type === "classifier"
+          ? [
+              { provider: "faux-jev", id: "jev-1" },
+              { provider: "other", id: "other-1" },
+            ]
+          : [],
+    });
+    await loopLlm("ask 修政策页");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+    expect(harness.notices.at(-1)?.message).toContain("请指定一个");
+  });
+
+  test("off 清除裁判；/loop 保留裁判设置", async () => {
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "YES\n继续"));
+    await loopLlm("chat 修政策页");
+    expect(harness.getStatus()).toContain("裁判chat");
+
+    await offNow();
+    // 没有裁判时 /loop 直接沿用上次设置
+    await loop("新目标");
+    expect(harness.getStatus()).toContain("裁判chat");
+
+    await loopLlm("off");
+    expect(harness.getStatus()).not.toContain("裁判");
+  });
+
+  test("裁判设置写入会话，恢复后沿用", async () => {
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "YES\n继续"));
+    await loopLlm("chat faux/faux-1 修政策页");
+    await offNow();
+
+    const saved = [...harness.entries]
+      .reverse()
+      .find((entry: any) => entry.customType === "pi-loop-state");
+    expect(saved?.data.judge).toBe("chat");
+    expect(saved?.data.judgeModel).toBe("faux/faux-1");
+
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "YES\n继续"));
+    harness.setSessionEntries([
+      {
+        type: "custom",
+        customType: "pi-loop-state",
+        data: {
+          phase: "off",
+          goal: "旧目标",
+          iteration: 2,
+          judge: "chat",
+          judgeModel: "faux/faux-1",
+        },
+      },
+    ]);
+    await handler("session_start")({}, harness.ctx);
+    await loop("再来");
+    expect(harness.getStatus()).toContain("裁判chat");
+  });
+
+  test("参数解析：模式、模型名、时长、目标的顺序", async () => {
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "YES\n继续"));
+
+    await loopLlm("sometimes 修政策页");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+
+    await loopLlm("off 30m");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+
+    await loopLlm("ask 0s 修政策页");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+
+    await loopLlm("chat faux/faux-1 30m 修政策页");
+    expect(harness.getStatus()).toContain("裁判chat");
+    expect(harness.getStatus()).toContain("剩 30m");
   });
 });

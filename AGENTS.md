@@ -48,12 +48,12 @@ pi-loop 维护规则。修改代码、文档或界面文案前先读本文件。
 
 ### 2. 点火与互斥
 
-| 机制                  | 时机         | 作用                             |
-| --------------------- | ------------ | -------------------------------- |
-| `agent_before_settle` | 模型即将结束 | 注入下一轮；预算到点改注入收尾   |
-| `agent_settled`       | 运行彻底结束 | 延迟重新点火；预算到点走收尾     |
-| 看门狗                | 每 15 s      | 已激活但空闲时点火；刷新剩余时间 |
-| `session_start`       | 会话启动恢复 | 读会话状态；按预算续跑或收尾     |
+| 机制                  | 时机         | 作用                                   |
+| --------------------- | ------------ | -------------------------------------- |
+| `agent_before_settle` | 模型即将结束 | 问裁判；注入下一轮；预算到点改注入收尾 |
+| `agent_settled`       | 运行彻底结束 | 延迟重新点火；预算到点走收尾           |
+| 看门狗                | 每 15 s      | 已激活但空闲时点火；刷新剩余时间       |
+| `session_start`       | 会话启动恢复 | 读会话状态；按预算续跑或收尾           |
 
 - `runActive`、`restartArmed`、`pendingRestart` 互斥。改动一道机制，必须检查其余三道。
 - 点火前检查 `ctx.isIdle()` 与 `ctx.hasPendingMessages()`。用户输入优先，避免迭代指令插进用户的运行。
@@ -99,7 +99,20 @@ pi-loop 维护规则。修改代码、文档或界面文案前先读本文件。
 - 停止与 `/loop-off-now` 清除预算状态。
 - 收尾轮不计入迭代，不触发停滞判定，也不触发压缩恢复。
 
-### 8. 依赖与打包
+### 8. 裁判判定
+
+对外用法见 README 的「裁判判定」。实现约束：
+
+- 判定点在 `agent_before_settle` 的错误恢复之后、注入下一轮之前。预算到点与收尾轮不判定：预算优先。
+- 判定失败（`null`，调用失败、超时、模型缺失）与答非所问（`undefined`，读不出判定词）都计入 `judgeDown`；到 `JUDGE_FAILURES` 停止循环。可用判定（`go`）归零。
+- 判定停止即调 `stopLoop`，理由取回答中第一个非判定词行，截断到 120 字符。
+- 裁判模型解析：`chat` 未命名时用 `ctx.model`，命名时在 `modelRegistry.getAvailable()` 按 provider/modelId 精确、裸 id 唯一匹配；`ask` 未命名时唯一分类器自动选用。命令执行时校验，不把不可用模型带进循环。
+- 裁判调用用 `withJudgeTimeout` 包裹（60 s，`AbortSignal`），聊天调用限 `JUDGE_MAX_TOKENS`。调用花费经 `addCost` 计入状态栏花费。
+- `judge`、`judgeModel` 写入 `pi-loop-state`，恢复时沿用；`judgeDown` 只在进程内使用，不跨进程恢复。
+- 会话视图读 `buildContextEntries()` 末尾 `JUDGE_VIEW_ENTRIES` 条，只取 user 与 assistant 的文本，每条截断到 `JUDGE_TEXT_CHARS`；视图构建失败返回空列表，照常判定（空视图下模型只能靠目标判断）。
+- 命令、解析与判定的分支已按 `fallow` 阈值拆分：改任一处后跑 `bun run quality`，不放宽阈值。
+
+### 9. 依赖与打包
 
 - 只用宿主提供的包。`pi-ai` 只用于 `isContextOverflow()`，不复制服务商正则。
 - 升级宿主版本：先提升 `devDependencies` 下限并 `bun install`，再 `bun run check`。`peerDependencies` 保持 `"*"`。
@@ -114,15 +127,15 @@ pi-loop 维护规则。修改代码、文档或界面文案前先读本文件。
 4. 运行 `bun run check`。必要时用临时事件模拟器覆盖改动路径，模拟器不提交。
 5. 通读 diff，删除复述、过期表述和未引用的临时文件。
 
-| 改动                       | 更新                                                   |
-| -------------------------- | ------------------------------------------------------ |
-| 命令、参数、状态栏、通知   | README 对应小节与 `index.ts` 字面量                    |
-| 点火、退避、预算、停止条件 | AGENTS.md「设计契约」与 README 用户表现                |
-| 提示词规则                 | README「每轮注入的迭代指令」与 `index.ts` 函数         |
-| 测试、覆盖率、质量阈值     | `tests/loop.test.ts`、`bunfig.toml`、`.fallowrc.jsonc` |
-| 安装方式、加载路径         | README「安装」                                         |
-| 包清单、依赖、发布内容     | `package.json`、AGENTS.md「依赖与打包」                |
-| 版本与历史                 | `CHANGELOG.md`、`package.json`                         |
+| 改动                             | 更新                                                   |
+| -------------------------------- | ------------------------------------------------------ |
+| 命令、参数、状态栏、通知         | README 对应小节与 `index.ts` 字面量                    |
+| 点火、退避、预算、裁判、停止条件 | AGENTS.md「设计契约」与 README 用户表现                |
+| 提示词规则                       | README「每轮注入的迭代指令」与 `index.ts` 函数         |
+| 测试、覆盖率、质量阈值           | `tests/loop.test.ts`、`bunfig.toml`、`.fallowrc.jsonc` |
+| 安装方式、加载路径               | README「安装」                                         |
+| 包清单、依赖、发布内容           | `package.json`、AGENTS.md「依赖与打包」                |
+| 版本与历史                       | `CHANGELOG.md`、`package.json`                         |
 
 ## 界面与文案
 

@@ -1,6 +1,6 @@
 {
   "name": "pi-loop",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Pi 扩展：持续自我迭代，可设时间预算",
   "keywords": [
     "pi-package"
