@@ -75,7 +75,7 @@ pi-loop 维护规则。修改代码、文档或界面文案前先读本文件。
 
 ### 5. 状态持久化
 
-- `phase`、`goal`、`iteration`、`deadline`、`budgetMs` 通过 `pi.appendEntry("pi-loop-state", ...)` 写入会话。进程内变量只是缓存。
+- `phase`、`goal`、`iteration`、`deadline`、`budgetMs` 与裁判字段（`judge`、`judgeModel`、`judgeDown`）通过 `pi.appendEntry("pi-loop-state", ...)` 写入会话。进程内变量只是缓存。
 - 恢复时先重置为无状态，再读最后一条状态记录。会话切换不继承旧循环。
 - `deadline` 是 epoch 毫秒。恢复后按原截止时间判断，不重新计时。
 - `wrapUpRequested` 与 `budgetNotified` 只在进程内使用，不跨进程恢复。
@@ -105,10 +105,11 @@ pi-loop 维护规则。修改代码、文档或界面文案前先读本文件。
 
 - 判定点在 `agent_before_settle` 的错误恢复之后、注入下一轮之前。预算到点与收尾轮不判定：预算优先。
 - 判定失败（`null`，调用失败、超时、模型缺失）与答非所问（`undefined`，读不出判定词）都计入 `judgeDown`；到 `JUDGE_FAILURES` 停止循环。可用判定（`go`）归零。
+- 失败通知带真实原因（`failed` 字段），同一次连续失败只发一次；计数立即写入会话。停止通知取最后一次失败的原因。
 - 判定停止即调 `stopLoop`，理由取回答中第一个非判定词行，截断到 120 字符。
-- 裁判模型解析：`chat` 未命名时用 `ctx.model`，命名时在 `modelRegistry.getAvailable()` 按 provider/modelId 精确、裸 id 唯一匹配；`ask` 未命名时唯一分类器自动选用。命令执行时校验，不把不可用模型带进循环。
+- 裁判模型解析：`chat` 未命名时用 `ctx.model`，命名时在 `modelRegistry.getAvailable()` 按 provider/modelId 精确、裸 id 唯一匹配；`ask` 未命名时唯一分类器自动选用。命令执行时校验，不把不可用模型带进循环；拒绝时给出 `/loop-llm chat` 这条出路。`chat` 未命名且没有会话模型时同样拒绝。
 - 裁判调用用 `withJudgeTimeout` 包裹（60 s，`AbortSignal`），聊天调用限 `JUDGE_MAX_TOKENS`。调用花费经 `addCost` 计入状态栏花费。
-- `judge`、`judgeModel` 写入 `pi-loop-state`，恢复时沿用；`judgeDown` 只在进程内使用，不跨进程恢复。
+- `judge`、`judgeModel`、`judgeDown` 写入 `pi-loop-state`，字段清单见「5. 状态持久化」。`judgeDown` 恢复时钳制在 `JUDGE_FAILURES - 1` 以内：重启后仍需一次新失败才停止，失败轮也不会被读成结束。
 - 会话视图读 `buildContextEntries()` 末尾 `JUDGE_VIEW_ENTRIES` 条，只取 user 与 assistant 的文本，每条截断到 `JUDGE_TEXT_CHARS`；视图构建失败返回空列表，照常判定（空视图下模型只能靠目标判断）。
 - 命令、解析与判定的分支已按 `fallow` 阈值拆分：改任一处后跑 `bun run quality`，不放宽阈值。
 
@@ -185,6 +186,7 @@ pi-loop 维护规则。修改代码、文档或界面文案前先读本文件。
   - 空闲到点补发收尾
   - 会话恢复与预算保留
   - 停止中恢复
+  - 裁判判定：准入拒绝、失败原因、超时、跨重启计数
   - 命令与显示标签
 - 新路径先补测试；临时模拟器只用于一次性验证，不提交。
 - 界面改动至少检查：普通运行、等待点火、预算剩余、报告收尾、手动停止、窄终端。

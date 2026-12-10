@@ -83,6 +83,8 @@ interface PersistedState {
   judge?: JudgeMode;
   /** 裁判模型 provider/modelId；省略时 chat 用会话模型，ask 自动选唯一分类器 */
   judgeModel?: string;
+  /** 裁判连续没有可用判定的轮数：随会话恢复，重启后不会把失败的轮读成自然结束 */
+  judgeDown?: number;
 }
 
 interface TickDetails {
@@ -118,10 +120,13 @@ interface JudgeViewLine {
 /** 裁判判定的结果：go 继续，stop 停止；undefined 是模型答了但读不出判定，null 是没答上来 */
 type JudgeVerdict = "go" | "stop" | undefined | null;
 
-/** 一次判定：结论加模型自己的理由（读不出结论时无理由） */
+/** 一次判定：结论、能读出时的裁判原话，以及没有可用判定时的真实原因 */
 interface JudgeOutcome {
   verdict: JudgeVerdict;
+  /** 判定能读出时裁判自己的理由，用作停止理由 */
   why?: string;
+  /** 没有可用判定的原因：模型缺失、调用报错、超时、回答被中断 */
+  failed?: string;
 }
 
 /** 注入到会话的自定义消息。 */
@@ -390,8 +395,10 @@ export default function piLoop(pi: ExtensionAPI): void {
   let judge: JudgeMode | undefined;
   /** 裁判模型 provider/modelId；chat 省略时用会话模型，ask 省略时用唯一分类器 */
   let judgeModel: string | undefined;
-  /** 裁判连续没有可用判定的轮数；只在进程内使用，不跨进程恢复 */
+  /** 裁判连续没有可用判定的轮数；写入会话，重启后继续累计 */
   let judgeDown = 0;
+  /** 同一次连续失败只提示一次：已发过失败通知 */
+  let judgeNoticeSent = false;
   /** 已请求收尾报告：报告轮结算后停止循环 */
   let wrapUpRequested = false;
   /** 预算到期提示只发一次 */
@@ -437,7 +444,13 @@ export default function piLoop(pi: ExtensionAPI): void {
   function clearJudge(): void {
     judge = undefined;
     judgeModel = undefined;
+    resetJudgeFailures();
+  }
+
+  /** 换裁判或判定恢复可用后重新计数；提示标记一起归零，新的失败再提示一次。 */
+  function resetJudgeFailures(): void {
     judgeDown = 0;
+    judgeNoticeSent = false;
   }
 
   /** 设置预算并从当前时刻计时；再次 /loop 的规则见 README。 */
@@ -504,6 +517,7 @@ export default function piLoop(pi: ExtensionAPI): void {
       budgetMs,
       judge,
       judgeModel,
+      judgeDown,
     };
     pi.appendEntry(ENTRY_TYPE, state);
   }
@@ -676,17 +690,27 @@ export default function piLoop(pi: ExtensionAPI): void {
     return deadline === undefined ? {} : { deadline, budgetMs };
   }
 
-  /** 还原裁判设置；模式或模型名不合法时丢弃。 */
+  /**
+   * 还原裁判设置与失败计数；模式或模型名不合法时丢弃。
+   * 计数封顶在 JUDGE_FAILURES - 1：恢复后仍需一次新的失败才停止，不会凭旧记录直接停。
+   */
   function readJudgeState(state: Partial<PersistedState> | undefined): {
     judge?: JudgeMode;
     judgeModel?: string;
+    judgeDown: number;
   } {
-    if (state?.judge !== "ask" && state?.judge !== "chat") return {};
+    if (state?.judge !== "ask" && state?.judge !== "chat") return { judgeDown: 0 };
     const model =
       typeof state.judgeModel === "string" && state.judgeModel.trim() !== ""
         ? state.judgeModel.trim()
         : undefined;
-    return { judge: state.judge, judgeModel: model };
+    const down =
+      typeof state.judgeDown === "number" && Number.isFinite(state.judgeDown) ? state.judgeDown : 0;
+    return {
+      judge: state.judge,
+      judgeModel: model,
+      judgeDown: Math.max(0, Math.min(Math.floor(down), JUDGE_FAILURES - 1)),
+    };
   }
 
   /** 读最后一条 pi-loop-state；无记录时保持无状态。 */
@@ -705,7 +729,7 @@ export default function piLoop(pi: ExtensionAPI): void {
       const restored = readJudgeState(state);
       judge = restored.judge;
       judgeModel = restored.judgeModel;
-      judgeDown = 0;
+      judgeDown = restored.judgeDown;
       break;
     }
   }
@@ -834,10 +858,28 @@ export default function piLoop(pi: ExtensionAPI): void {
     return spec === undefined ? (ctx.model ?? undefined) : findSpec(available, spec);
   }
 
+  /** 裁判模型找不到时的原因：点名时指向那个模型，未点名时说自动选用的条件。 */
+  function judgeModelReason(spec: string | undefined, missing: string): string {
+    return spec === undefined ? missing : `模型「${spec}」不在可用列表里`;
+  }
+
+  /** 裁判调用没有回应的原因：超时。 */
+  function judgeTimeoutReason(): string {
+    return `裁判在 ${JUDGE_TIMEOUT_MS / 1_000} s 内没有回应`;
+  }
+
+  /** 裁判回答没有正常完成时的原因：优先用服务商给的错误文本。 */
+  function judgeStopReason(answer: { stopReason: string; errorMessage?: string }): string {
+    const detail = answer.errorMessage?.trim();
+    return detail ? summarizeError(detail) : `裁判回答没有完成（${answer.stopReason}）`;
+  }
+
   /** 聊天裁判：一次调用，读回答里的判定词。答非所问算 undefined，调用失败算 null。 */
   async function chatJudge(ctx: ExtensionContext, view: JudgeViewLine[]): Promise<JudgeOutcome> {
     const model = resolveChatJudge(ctx, judgeModel);
-    if (model === undefined) return { verdict: null };
+    if (model === undefined) {
+      return { verdict: null, failed: judgeModelReason(judgeModel, "会话没有当前模型") };
+    }
     const prompt = [
       `目标：${goal}`,
       `这是第 ${iteration} 轮。`,
@@ -857,12 +899,14 @@ export default function piLoop(pi: ExtensionAPI): void {
         { maxTokens: JUDGE_MAX_TOKENS, signal },
       ),
     );
-    if (answer === undefined) return { verdict: null };
-    if (answer.stopReason !== "stop") return { verdict: null };
+    if (answer === undefined) return { verdict: null, failed: judgeTimeoutReason() };
+    if (answer.stopReason !== "stop") return { verdict: null, failed: judgeStopReason(answer) };
     addCost(answer.usage);
     const said = toText(answer.content).trim();
     const verdict = readVerdict(said);
-    return verdict === undefined ? { verdict: undefined } : { verdict, why: said };
+    return verdict === undefined
+      ? { verdict: undefined, failed: "回答里读不出 YES 或 NO" }
+      : { verdict, why: said };
   }
 
   /** 选分类器裁判：指定模型名时精确匹配，否则唯一分类器自动选用。 */
@@ -879,7 +923,9 @@ export default function piLoop(pi: ExtensionAPI): void {
   /** 分类器裁判：类型化判定，带置信度。 */
   async function askJudge(ctx: ExtensionContext, view: JudgeViewLine[]): Promise<JudgeOutcome> {
     const model = resolveAskJudge(ctx);
-    if (model === undefined) return { verdict: null };
+    if (model === undefined) {
+      return { verdict: null, failed: judgeModelReason(judgeModel, "没有可用的分类器模型") };
+    }
     const result = await withJudgeTimeout((signal) =>
       ctx.modelRegistry.classify(
         model as never,
@@ -899,12 +945,12 @@ export default function piLoop(pi: ExtensionAPI): void {
         { signal },
       ),
     );
-    if (result === undefined) return { verdict: null };
-    if (result.stopReason !== "stop") return { verdict: null };
+    if (result === undefined) return { verdict: null, failed: judgeTimeoutReason() };
+    if (result.stopReason !== "stop") return { verdict: null, failed: judgeStopReason(result) };
     if (result.usage) addCost(result.usage);
     const answer = result.answers.verdict;
     if (answer?.type !== "choice" || (answer.choice !== "go" && answer.choice !== "stop")) {
-      return { verdict: undefined };
+      return { verdict: undefined, failed: "回答里没有 go 或 stop" };
     }
     const confidence =
       typeof answer.confidence === "number" && Number.isFinite(answer.confidence)
@@ -918,48 +964,59 @@ export default function piLoop(pi: ExtensionAPI): void {
    * 其余情况（go、答非所问、未到失败上限）让循环继续。
    */
   async function settleJudge(ctx: ExtensionContext): Promise<"continue" | "stop"> {
-    const { verdict, why } = await runJudge(ctx);
-    if (verdict === "stop") {
-      const reason = why !== undefined ? judgeReason(why) : "";
+    const outcome = await runJudge(ctx);
+    if (outcome.verdict === "stop") {
+      const reason = outcome.why !== undefined ? judgeReason(outcome.why) : "";
       stopLoop(
         ctx,
         `裁判判定停止${reason !== "" ? `：${summarizeError(reason)}` : "（裁判未给理由）"}`,
       );
       return "stop";
     }
-    if (verdict === null || verdict === undefined) {
+    if (outcome.verdict === null || outcome.verdict === undefined) {
       judgeDown += 1;
+      // 失败计数立即写入会话：进程在下一轮注入前被杀，恢复后仍按失败处理
+      persist();
       if (judgeDown >= JUDGE_FAILURES) {
-        stopLoop(ctx, `裁判连续 ${JUDGE_FAILURES} 轮没有可用判定；检查模型配置后可重新 /loop-llm`);
+        const detail = outcome.failed ? `（${outcome.failed}）` : "";
+        stopLoop(
+          ctx,
+          `裁判连续 ${JUDGE_FAILURES} 轮没有可用判定${detail}；检查模型配置后可重新 /loop-llm`,
+        );
         return "stop";
       }
+      notifyJudgeDown(ctx, outcome.failed);
       return "continue";
     }
-    judgeDown = 0;
+    resetJudgeFailures();
     return "continue";
   }
 
   /**
-   * 判定本轮结束后是否继续。go 或答非所问都继续；判定停止则停；
-   * 连续多轮没有可用判定也停，不让坏裁判空转。
+   * 裁判没给出可用判定时提示一次，带上真实原因。
+   * 同一次连续失败只提示一次，否则循环每轮都在刷同一句话。
+   */
+  function notifyJudgeDown(ctx: ExtensionContext, failed: string | undefined): void {
+    if (judgeNoticeSent) return;
+    judgeNoticeSent = true;
+    const detail = failed !== undefined ? `：${failed}` : "";
+    ctx.ui.notify(
+      `pi-loop：裁判没有给出可用判定${detail}。循环继续；连续 ${JUDGE_FAILURES} 轮会停止。检查裁判模型配置，或改用 /loop-llm chat。`,
+      "warning",
+    );
+  }
+
+  /**
+   * 问一次裁判。异常不向外抛：转成没有可用判定并在 failed 里带上原因。
+   * 是否提示、计数与停止由调用方决定。
    */
   async function runJudge(ctx: ExtensionContext): Promise<JudgeOutcome> {
     const view = buildJudgeView(ctx);
     try {
-      const outcome = judge === "ask" ? await askJudge(ctx, view) : await chatJudge(ctx, view);
-      if (outcome.verdict === null) {
-        ctx.ui.notify(
-          `pi-loop：裁判没有给出可用判定，循环继续；连续 ${JUDGE_FAILURES} 轮会停止。`,
-          "warning",
-        );
-      }
-      return outcome;
+      return judge === "ask" ? await askJudge(ctx, view) : await chatJudge(ctx, view);
     } catch (error) {
-      ctx.ui.notify(
-        `pi-loop：裁判调用失败，循环继续：${summarizeError(error instanceof Error ? error.message : String(error))}`,
-        "warning",
-      );
-      return { verdict: null };
+      const detail = error instanceof Error ? error.message : String(error);
+      return { verdict: null, failed: summarizeError(detail) };
     }
   }
 
@@ -1242,7 +1299,7 @@ export default function piLoop(pi: ExtensionAPI): void {
       else {
         judge = judgeSetting.mode;
         judgeModel = judgeSetting.model;
-        judgeDown = 0;
+        resetJudgeFailures();
       }
     }
 
@@ -1278,7 +1335,6 @@ export default function piLoop(pi: ExtensionAPI): void {
    * 启动前验证裁判模型可用：否则循环跑起来后每轮都在报错。
    * 返回给用户的错误提示；undefined 表示可用。
    */
-  /** 启动前验证裁判模型可用，返回给用户的错误提示；undefined 表示可用。 */
   function judgeProblem(ctx: ExtensionContext, parsed: JudgeArgs): string | undefined {
     if (parsed.mode === "off") return undefined;
     return parsed.mode === "ask" ? askJudgeProblem(ctx, parsed) : chatJudgeProblem(ctx, parsed);
@@ -1293,7 +1349,7 @@ export default function piLoop(pi: ExtensionAPI): void {
 
     if (parsed.judgeModel !== undefined) {
       return findSpec(classifiers, parsed.judgeModel) === undefined
-        ? `分类器模型「${parsed.judgeModel}」不可用。可用分类器见 /models；不带模型名且只有一个分类器时自动选用。`
+        ? `分类器模型「${parsed.judgeModel}」不可用。可用分类器见 /models；不带模型名且只有一个分类器时自动选用，或改用 /loop-llm chat。`
         : undefined;
     }
     if (classifiers.length === 0) {
@@ -1301,14 +1357,18 @@ export default function piLoop(pi: ExtensionAPI): void {
     }
     if (classifiers.length > 1) {
       const first = classifiers[0];
-      return `有 ${classifiers.length} 个分类器模型，请指定一个，如 /loop-llm ask ${first?.provider}/${first?.id}。`;
+      return `有 ${classifiers.length} 个分类器模型，请指定一个，如 /loop-llm ask ${first?.provider}/${first?.id}；或改用 /loop-llm chat。`;
     }
     return undefined;
   }
 
-  /** chat 裁判的模型检查：指定模型要在可用列表里；未指定时用会话当前模型。 */
+  /** chat 裁判的模型检查：指定模型要在可用列表里；未指定时要有一个会话模型。 */
   function chatJudgeProblem(ctx: ExtensionContext, parsed: JudgeArgs): string | undefined {
-    if (parsed.judgeModel === undefined) return undefined;
+    if (parsed.judgeModel === undefined) {
+      return ctx.model === undefined || ctx.model === null
+        ? "会话没有当前模型，裁判无法调用。先在 Pi 里选一个模型，或写 /loop-llm chat provider/modelId 指定裁判模型。"
+        : undefined;
+    }
     const available = ctx.modelRegistry.getAvailable();
 
     return findSpec(available, parsed.judgeModel) === undefined

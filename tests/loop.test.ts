@@ -534,4 +534,126 @@ describe("裁判判定", () => {
     expect(harness.getStatus()).toContain("裁判chat");
     expect(harness.getStatus()).toContain("剩 30m");
   });
+
+  test("裁判调用失败时通知带真实原因，同一次连续失败只提示一次", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      ...chatRegistry(() => ""),
+      complete: async () => {
+        throw new Error("裁判模型不可用");
+      },
+    });
+    await loopLlm("chat faux/faux-1 修政策页");
+
+    const first = await beforeSettle("completed");
+    expect(first?.continue).toBe(true);
+    const down = () => harness!.notices.filter((item) => item.message.includes("没有给出可用判定"));
+    expect(down()).toHaveLength(1);
+    expect(down()[0].message).toContain("裁判模型不可用");
+    expect(down()[0].message).toContain("/loop-llm chat");
+    expect(down()[0].type).toBe("warning");
+
+    const second = await beforeSettle("completed");
+    expect(second?.continue).toBe(true);
+    expect(down()).toHaveLength(1);
+  });
+
+  test("裁判超时时通知说明超时", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      ...chatRegistry(() => ""),
+      complete: () => new Promise(() => {}),
+    });
+    await loopLlm("chat faux/faux-1 1h 目标");
+
+    const pending = beforeSettle("completed");
+    jest.advanceTimersByTime(60_000);
+    const result = await pending;
+
+    expect(result?.continue).toBe(true);
+    expect(harness.notices.at(-1)?.message).toContain("60 s 内没有回应");
+  });
+
+  test("答非所问的原因与失败上限原因", async () => {
+    harness = createHarness();
+    harness.setModelRegistry(chatRegistry(() => "我觉得差不多可以了"));
+    await loopLlm("chat 修政策页");
+
+    await beforeSettle("completed");
+    expect(harness.notices.at(-1)?.message).toContain("读不出 YES 或 NO");
+    await beforeSettle("completed");
+    const third = await beforeSettle("completed");
+    expect(third).toBeUndefined();
+    expect(harness.notices.at(-1)?.message).toContain("读不出 YES 或 NO");
+  });
+
+  test("ask 指定的分类器不可用时拒绝并指向 chat", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      getAvailable: () => [],
+      getModelsOfType: () => [{ provider: "faux-jev", id: "jev-1" }],
+      classify: async () => {
+        throw new Error("测试不应调用 classify");
+      },
+    });
+
+    await loopLlm("ask other/other-1 修政策页");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+    expect(harness.notices.at(-1)?.message).toContain("分类器模型「other/other-1」不可用");
+    expect(harness.notices.at(-1)?.message).toContain("/loop-llm chat");
+    expect(harness.getStatus()).toBeUndefined();
+  });
+
+  test("chat 没有会话模型时启动前拒绝", async () => {
+    harness = createHarness();
+    harness.ctx.model = undefined;
+
+    await loopLlm("chat 修政策页");
+    expect(harness.notices.at(-1)?.type).toBe("error");
+    expect(harness.notices.at(-1)?.message).toContain("会话没有当前模型");
+    expect(harness.notices.at(-1)?.message).toContain("/loop-llm chat");
+    expect(harness.getStatus()).toBeUndefined();
+  });
+
+  test("重启后失败的轮次重试，计数继续累计", async () => {
+    harness = createHarness();
+    harness.setModelRegistry({
+      ...chatRegistry(() => ""),
+      complete: async () => {
+        throw new Error("裁判模型不可用");
+      },
+    });
+    harness.setSessionEntries([
+      {
+        type: "custom",
+        customType: "pi-loop-state",
+        data: {
+          phase: "running",
+          goal: "恢复目标",
+          iteration: 2,
+          judge: "chat",
+          judgeModel: "faux/faux-1",
+          judgeDown: 1,
+        },
+      },
+    ]);
+
+    await handler("session_start")({}, harness.ctx);
+    jest.advanceTimersByTime(1_500);
+    // 恢复后先点火一轮：失败的轮是重试，不是结束
+    expect(harness.sent.at(-1)?.content).toContain("恢复目标");
+    expect(harness.getStatus()).toContain("裁判chat");
+
+    const retried = await beforeSettle("completed");
+    expect(retried?.continue).toBe(true);
+    const saved = [...harness.entries]
+      .reverse()
+      .find((entry: any) => entry.customType === "pi-loop-state");
+    expect(saved?.data.judgeDown).toBe(2);
+
+    // 计数从会话接着算：再一次失败就到顶
+    const third = await beforeSettle("completed");
+    expect(third).toBeUndefined();
+    expect(harness.notices.at(-1)?.message).toContain("连续 3 轮没有可用判定");
+  });
 });
